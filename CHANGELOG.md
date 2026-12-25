@@ -7,6 +7,8 @@ tagged via `make tag`).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-25
+
 SQLite files written by v0.3 are upgraded when opened. This is one-way: v0.3
 must not write to an upgraded file. Checkpoint IDs changed, so the first
 replication after the upgrade scans all changes once.
