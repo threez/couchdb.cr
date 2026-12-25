@@ -7,6 +7,46 @@ tagged via `make tag`).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-25
+
+SQLite files written by v0.3 are upgraded when opened. This is one-way: v0.3
+must not write to an upgraded file. Checkpoint IDs changed, so the first
+replication after the upgrade scans all changes once.
+
+### Changed
+
+- The winning revision is chosen by CouchDB's rule instead of by arrival order,
+  and conflicting revisions are kept. Any leaf can be updated or removed by `rev`.
+- `changes` returns each document once and lists all leaf revisions.
+- `bulk_get` returns `_revisions`.
+- Replication ends with `ok? == false` when documents could not be transferred.
+- Runs with a `filter` proc are only resumable with the new `filter_id` argument.
+- A `put` without `_attachments` drops the attachments, as in CouchDB.
+- `LocalReplica` stores checkpoints on both sides, and `close` waits for a sync
+  run in progress.
+- HTTP requests have a connect (10 s) and read (60 s) timeout, configurable on
+  `Adapter::HTTP`.
+
+### Fixed
+
+- `all_docs`, `find` and `query` returned deleted documents.
+- Replicated updates and deletes lacked their revision history, so CouchDB
+  stored them as conflicts and kept deleted documents alive.
+- Replication skipped documents after a failed write, after a filtered run, and
+  when a local database was recreated or shared its file name with another one.
+- Replication with CouchDB 3.x restarted from the beginning every time.
+- Deleted documents could not be recreated, and `put` ignored `_deleted`.
+- Using the database inside a `changes_feed` block raised `DB::PoolTimeout`.
+- `LocalReplica` kept polling after `close`, did not retry failed runs until the
+  next change, and ignored `bearer_token=`, `tls=` and the interceptors.
+- Upstream mode wrote `bulk_docs` and attachments to the local database only and
+  did not call the conflict hooks.
+- `docs_written` was 0 when replicating to CouchDB.
+- `$elemMatch` never matched scalar array elements.
+- `startkey` and `endkey` containing quotes produced invalid requests over HTTP.
+- `put` replaced inline attachment data in the caller's document.
+- Multi-statement SQLite writes were not atomic; HTTP connections were not closed.
+
 ## [0.3.2] - 2026-10-11
 
 - Upgraded to ameba 1.7.0 and standardized the CI pipeline (split lint/test

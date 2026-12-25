@@ -30,7 +30,7 @@ This is a Crystal shard providing a CouchDB client with both local (SQLite) and 
 
 `Adapter::Base` defines ~23 abstract methods (CRUD, queries, replication primitives, attachments). Two implementations:
 
-- **`Adapter::SQLite`** — local-first storage with full revision history, 4-table schema (`docs`, `revs`, `local_docs`, `update_seq`, `attachments`)
+- **`Adapter::SQLite`** — local-first storage with full revision history (`docs`, `revs`, `local_docs`, `update_seq`, `attachments`, `meta`). `docs.leaf`/`docs.winner` are maintained by `store_doc`; schema changes go through `migrate!` and `PRAGMA user_version`. Code inside `with_tx` must use the yielded connection (the pool has only one)
 - **`Adapter::HTTP`** — proxies operations to a remote CouchDB server over HTTP/HTTPS with bearer token auth, TLS, and request/response interceptors
 
 `Database` is the public facade that auto-detects which adapter to use based on location string (`http://...` → HTTP, `:memory:` → in-memory SQLite, anything else → file SQLite). It also accepts a pre-built adapter instance.
@@ -41,9 +41,9 @@ This is a Crystal shard providing a CouchDB client with both local (SQLite) and 
 
 ### Replication
 
-`Replication::Replicator` implements the 7-step CouchDB replication protocol between any two adapters (cross-adapter replication works: SQLite ↔ HTTP, SQLite ↔ SQLite, etc.). It is resumable via `Replication::Checkpoint`, which stores progress in `_local/` documents (never replicated). Checkpoint ID is derived from an MD5 hash of both database names.
+`Replication::Replicator` implements the 7-step CouchDB replication protocol between any two adapters (cross-adapter replication works: SQLite ↔ HTTP, SQLite ↔ SQLite, etc.). It is resumable via `Replication::Checkpoint`, which stores progress in `_local/` documents (never replicated). Checkpoint ID is derived from an MD5 hash of both sides' `replication_id` plus the filter scope. `bulk_get` must return `_revisions`, otherwise targets store updates as conflicts.
 
-Conflict resolution hooks (`on_conflict`, `on_remove_conflict`) are called during both normal writes and the replication write path.
+Conflict resolution hooks (`on_conflict`, `on_remove_conflict`) are called for `put` and `remove` only, never on the replication write path, which keeps conflicting revisions as leaves.
 
 ### Error Hierarchy
 

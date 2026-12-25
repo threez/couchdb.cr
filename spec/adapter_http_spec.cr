@@ -434,6 +434,46 @@ else
       remote.get("rep-sync-local-doc").id.should eq("rep-sync-local-doc")
     end
 
+    it "pushes updates and deletes without leaving conflicts" do
+      remote = http_db
+      local = CouchDB::Database.new(":memory:")
+      rev = local.put(make_doc("rep-lineage-push", v: "1"))[:rev]
+      local.replicate_to(remote).ok?.should be_true
+
+      doc = make_doc("rep-lineage-push", v: "2")
+      doc.rev = rev
+      rev = local.put(doc)[:rev]
+      local.replicate_to(remote).ok?.should be_true
+      remote.get("rep-lineage-push").rev.should eq(rev)
+      response = HTTP::Client.get("#{DB_URL}/rep-lineage-push?conflicts=true", headers: e2e_headers)
+      JSON.parse(response.body)["_conflicts"]?.should be_nil
+
+      local.remove("rep-lineage-push", rev)
+      local.replicate_to(remote).ok?.should be_true
+      expect_raises(CouchDB::NotFound) { remote.get("rep-lineage-push") }
+    end
+
+    it "pulls deletes" do
+      remote = http_db
+      local = CouchDB::Database.new(":memory:")
+      rev = remote.put(make_doc("rep-lineage-pull"))[:rev]
+      local.replicate_from(remote).ok?.should be_true
+      local.get("rep-lineage-pull").rev.should eq(rev)
+
+      remote.remove("rep-lineage-pull", rev)
+      local.replicate_from(remote).ok?.should be_true
+      expect_raises(CouchDB::NotFound) { local.get("rep-lineage-pull") }
+    end
+
+    it "agrees with the server on the winner of a conflict" do
+      remote = http_db
+      local = CouchDB::Database.new(":memory:")
+      remote.put(make_doc("rep-conflict", v: "remote"))
+      local.put(make_doc("rep-conflict", v: "local"))
+      local.sync(remote).ok?.should be_true
+      local.get("rep-conflict").rev.should eq(remote.get("rep-conflict").rev)
+    end
+
     it "replicates attachments from HTTP to SQLite" do
       remote = http_db
       rev = remote.put(make_doc("rep-att-src"))[:rev]

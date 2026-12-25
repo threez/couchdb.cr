@@ -28,6 +28,8 @@ module CouchDB
       getter? ok : Bool
       # Error message when `ok` is `false`; `nil` on success.
       getter error : String?
+      # The exception that ended the run, if any.
+      getter exception : Exception?
 
       # Creates a new session for a replication from *source_url* to *target_url*.
       # All counters start at zero and `ok` starts as `false` until `finish!` is called.
@@ -49,13 +51,20 @@ module CouchDB
         @last_seq = seq
       end
 
+      # Sets the sequence the run starts from, so that a run without changes reports
+      # its actual position. Called by `Replicator`.
+      def start_at(seq : String)
+        @last_seq = seq
+      end
+
       # Marks the session as successful. Called by `Replicator` after all batches complete.
       def finish!
         @ok = true
       end
 
-      # Records an error message and marks the session as failed.
-      def fail!(message : String)
+      # Records an error message and marks the session as failed. *exception* is the
+      # cause, when the run was aborted by one.
+      def fail!(message : String, @exception : Exception? = nil)
         @error = message
         @ok = false
       end

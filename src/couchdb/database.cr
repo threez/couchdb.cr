@@ -75,6 +75,11 @@ module CouchDB
       @adapter.info
     end
 
+    # Stable identifier of the underlying database. See `Adapter#replication_id`.
+    def replication_id : String
+      @adapter.replication_id
+    end
+
     # Fetches the winning revision of a document. Raises `NotFound` if absent or deleted.
     def get(id : String) : Document
       @adapter.get(id)
@@ -412,29 +417,38 @@ module CouchDB
     # Pass *selector* (a Mango selector as `JSON::Any`) to filter by document content.
     # Pass *filter* for an ad-hoc `Proc(Document, Bool)` predicate.
     # *selector* and *filter* are mutually exclusive; *filter* takes precedence.
+    #
+    # A *filter* cannot be fingerprinted, so such runs scan all changes every time.
+    # Pass a *filter_id* naming the filter's behaviour to make them resumable, and
+    # change it whenever the filter changes.
     def replicate_to(
       target : Database,
       doc_ids : Array(String)? = nil,
       selector : JSON::Any? = nil,
       filter : Proc(Document, Bool)? = nil,
+      filter_id : String? = nil,
     ) : Replication::Session
       proc = filter || selector_to_filter(selector)
-      Replication::Replicator.new(@adapter, target.adapter, doc_ids, proc).replicate
+      filter_id = "selector:#{selector.to_json}" if selector && filter.nil?
+      Replication::Replicator.new(@adapter, target.adapter, doc_ids, proc, filter_id: filter_id).replicate
     end
 
     # Pulls changes from *source* into this database. Returns a `Replication::Session`.
     #
     # Pass *doc_ids* to replicate only specific documents by ID.
     # Pass *selector* (a Mango selector as `JSON::Any`) to filter by document content.
-    # Pass *filter* for an ad-hoc `Proc(Document, Bool)` predicate.
+    # Pass *filter* for an ad-hoc `Proc(Document, Bool)` predicate, and *filter_id* to
+    # make it resumable (see `#replicate_to`).
     def replicate_from(
       source : Database,
       doc_ids : Array(String)? = nil,
       selector : JSON::Any? = nil,
       filter : Proc(Document, Bool)? = nil,
+      filter_id : String? = nil,
     ) : Replication::Session
       proc = filter || selector_to_filter(selector)
-      Replication::Replicator.new(source.adapter, @adapter, doc_ids, proc).replicate
+      filter_id = "selector:#{selector.to_json}" if selector && filter.nil?
+      Replication::Replicator.new(source.adapter, @adapter, doc_ids, proc, filter_id: filter_id).replicate
     end
 
     # Bidirectional sync: pulls from *remote* then pushes to *remote*.
@@ -445,9 +459,10 @@ module CouchDB
       doc_ids : Array(String)? = nil,
       selector : JSON::Any? = nil,
       filter : Proc(Document, Bool)? = nil,
+      filter_id : String? = nil,
     )
-      replicate_from(remote, doc_ids: doc_ids, selector: selector, filter: filter)
-      replicate_to(remote, doc_ids: doc_ids, selector: selector, filter: filter)
+      replicate_from(remote, doc_ids: doc_ids, selector: selector, filter: filter, filter_id: filter_id)
+      replicate_to(remote, doc_ids: doc_ids, selector: selector, filter: filter, filter_id: filter_id)
     end
 
     # Creates a `LocalReplica`: a local SQLite database that continuously syncs
@@ -457,8 +472,7 @@ module CouchDB
     # `write_upstream: true` to write to the remote instead and block until
     # the change replicates locally.
     #
-    # Checkpoints are stored on the remote only, so deleting and recreating the
-    # local file resumes from where replication left off.
+    # Deleting the local file is safe: the next start pulls everything again.
     #
     # ```
     # db = CouchDB::Database.local_replica("notes.db",
@@ -701,8 +715,15 @@ module CouchDB
       case op
       when "$all"  then match_all_op?(arr, operand.as_a)
       when "$size" then arr.size == operand.raw.as(Int64 | Float64).to_i
-      else              arr.any? { |elem| match_selector?(elem, operand) } # $elemMatch
+      else              arr.any? { |elem| match_element?(elem, operand) } # $elemMatch
       end
+    end
+
+    # `$elemMatch` takes either operators for the element itself (`{"$gt": 5}`) or a
+    # selector for the element's fields.
+    private def match_element?(elem : JSON::Any, operand : JSON::Any) : Bool
+      operators = operand.as_h.any? { |key, _| key.starts_with?('$') && !key.in?("$and", "$or", "$nor") }
+      operators ? match_condition?(elem, operand) : match_selector?(elem, operand)
     end
 
     private def match_all_op?(arr : Array(JSON::Any), required : Array(JSON::Any)) : Bool

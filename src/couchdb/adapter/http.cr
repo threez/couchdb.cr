@@ -30,6 +30,11 @@ module CouchDB
       @request_interceptor : RequestInterceptor? = nil
       @response_interceptor : ResponseInterceptor? = nil
 
+      # Maximum time to wait for a connection to the server.
+      property connect_timeout : Time::Span = 10.seconds
+      # Maximum time to wait for the server to send data.
+      property read_timeout : Time::Span = 60.seconds
+
       # Assigns a TLS client context for mutual TLS (mTLS) authentication.
       # Applied to every outgoing HTTPS connection.
       #
@@ -91,7 +96,15 @@ module CouchDB
       def close
       end
 
+      # Identifies the remote database by its URL, without credentials.
+      def replication_id : String
+        "#{@base_url}#{@db_path}"
+      end
+
       # HTTP implementation of `Adapter#info`. See `Adapter#info` for the contract.
+      #
+      # CouchDB sequences are opaque strings such as `"12-g1AAA…"`; `update_seq` is
+      # their numeric prefix. Use `changes[:last_seq]` for a value to resume from.
       def info : NamedTuple(db_name: String, doc_count: Int64, update_seq: Int64)
         resp = get_request(@db_path)
         check_response!(resp)
@@ -99,7 +112,7 @@ module CouchDB
         db_name = data["db_name"]?.try(&.as_s?) || @db_name
         doc_count = data["doc_count"]?.try(&.as_i64?) || 0_i64
         update_seq = data["update_seq"]?.try(&.as_i64?) ||
-                     data["update_seq"]?.try(&.as_s?.try(&.to_i64?)) || 0_i64
+                     data["update_seq"]?.try(&.as_s?.try(&.split('-').first.to_i64?)) || 0_i64
         {db_name: db_name, doc_count: doc_count, update_seq: update_seq}
       end
 
@@ -124,7 +137,7 @@ module CouchDB
 
       # HTTP implementation of `Adapter#remove`. See `Adapter#remove` for the contract.
       def remove(id : String, rev : String) : NamedTuple(ok: Bool)
-        resp = delete_request("#{@db_path}/#{encode_doc_id(id)}?rev=#{rev}")
+        resp = delete_request("#{@db_path}/#{encode_doc_id(id)}?rev=#{URI.encode_www_form(rev)}")
         raise NotFound.new(id) if resp.status_code == 404
         raise Conflict.new(id, rev) if resp.status_code == 409
         check_response!(resp)
@@ -148,11 +161,27 @@ module CouchDB
         resp = post_request("#{@db_path}/_bulk_docs", payload)
         check_response!(resp)
 
-        JSON.parse(resp.body).as_a.map do |item|
+        results = JSON.parse(resp.body).as_a
+        return replication_results(docs, results) unless new_edits
+
+        results.map do |item|
           id = item["id"]?.try(&.as_s?) || ""
           rev = item["rev"]?.try(&.as_s?) || ""
           ok = item["ok"]?.try(&.as_bool?) || false
           {id: id, rev: rev, ok: ok}
+        end
+      end
+
+      # With `new_edits: false` CouchDB lists only the failures, while other servers
+      # list every document. Report one result per document in both cases.
+      private def replication_results(docs : Array(Document), results : Array(JSON::Any)) : Array(NamedTuple(id: String, rev: String, ok: Bool))
+        failures = results.select(&.["error"]?)
+        docs.map do |doc|
+          rev = doc.rev || ""
+          failed = failures.any? do |item|
+            item["id"]?.try(&.as_s?) == doc.id && {nil, rev}.includes?(item["rev"]?.try(&.as_s?))
+          end
+          {id: doc.id, rev: rev, ok: !failed}
         end
       end
 
@@ -165,8 +194,8 @@ module CouchDB
         params = "include_docs=#{include_docs}&skip=#{skip}"
         params += "&limit=#{limit}" if limit
         # CouchDB requires keys to be JSON-encoded strings in the URL
-        params += "&startkey=#{URI.encode_path("\"#{startkey}\"")}" if startkey
-        params += "&endkey=#{URI.encode_path("\"#{endkey}\"")}" if endkey
+        params += "&startkey=#{URI.encode_www_form(startkey.to_json)}" if startkey
+        params += "&endkey=#{URI.encode_www_form(endkey.to_json)}" if endkey
         resp = get_request("#{@db_path}/_all_docs?#{params}")
         check_response!(resp)
         data = JSON.parse(resp.body)
@@ -180,7 +209,7 @@ module CouchDB
       def changes(since : String = "0", limit : Int32? = nil, include_docs : Bool = false) : NamedTuple(
         last_seq: String,
         results: Array(JSON::Any))
-        params = "since=#{since}&include_docs=#{include_docs}"
+        params = "since=#{URI.encode_www_form(since)}&include_docs=#{include_docs}&style=all_docs"
         params += "&limit=#{limit}" if limit
         resp = get_request("#{@db_path}/_changes?#{params}")
         check_response!(resp)
@@ -228,7 +257,7 @@ module CouchDB
       def bulk_get(id_revs : Array(NamedTuple(id: String, rev: String))) : Array(Document)
         docs_param = id_revs.map { |pair| {"id" => pair[:id], "rev" => pair[:rev]} }
         payload = {"docs" => docs_param}.to_json
-        resp = post_request("#{@db_path}/_bulk_get?attachments=true", payload)
+        resp = post_request("#{@db_path}/_bulk_get?revs=true&attachments=true", payload)
         check_response!(resp)
 
         docs = [] of Document
@@ -268,7 +297,13 @@ module CouchDB
 
       # HTTP implementation of `Adapter#get_attachment`. See `Adapter#get_attachment` for the contract.
       def get_attachment(id : String, attname : String) : NamedTuple(data: Bytes, content_type: String)
-        resp = get_request("#{@db_path}/#{encode_doc_id(id)}/#{encode_doc_id(attname)}")
+        fetch_attachment(id, attname)
+      end
+
+      private def fetch_attachment(id : String, attname : String, rev : String? = nil) : NamedTuple(data: Bytes, content_type: String)
+        path = "#{@db_path}/#{encode_doc_id(id)}/#{encode_doc_id(attname)}"
+        path += "?rev=#{URI.encode_www_form(rev)}" if rev
+        resp = get_request(path)
         raise NotFound.new("#{id}/#{attname}") if resp.status_code == 404
         check_response!(resp)
         ct = resp.headers["Content-Type"]? || "application/octet-stream"
@@ -278,7 +313,7 @@ module CouchDB
       # HTTP implementation of `Adapter#put_attachment`. See `Adapter#put_attachment` for the contract.
       def put_attachment(id : String, attname : String, rev : String,
                          data : Bytes, content_type : String) : NamedTuple(ok: Bool, id: String, rev: String)
-        path = "#{@db_path}/#{encode_doc_id(id)}/#{encode_doc_id(attname)}?rev=#{rev}"
+        path = "#{@db_path}/#{encode_doc_id(id)}/#{encode_doc_id(attname)}?rev=#{URI.encode_www_form(rev)}"
         resp = put_raw_request(path, data, content_type)
         raise Conflict.new(id, rev) if resp.status_code == 409
         check_response!(resp)
@@ -288,7 +323,7 @@ module CouchDB
 
       # HTTP implementation of `Adapter#delete_attachment`. See `Adapter#delete_attachment` for the contract.
       def delete_attachment(id : String, attname : String, rev : String) : NamedTuple(ok: Bool, id: String, rev: String)
-        path = "#{@db_path}/#{encode_doc_id(id)}/#{encode_doc_id(attname)}?rev=#{rev}"
+        path = "#{@db_path}/#{encode_doc_id(id)}/#{encode_doc_id(attname)}?rev=#{URI.encode_www_form(rev)}"
         resp = delete_request(path)
         raise NotFound.new("#{id}/#{attname}") if resp.status_code == 404
         raise Conflict.new(id, rev) if resp.status_code == 409
@@ -308,7 +343,7 @@ module CouchDB
           next if meta_h["data"]?                     # already inlined
           next unless meta_h["stub"]?.try(&.as_bool?) # not a stub
           begin
-            att = get_attachment(doc.id, attname)
+            att = fetch_attachment(doc.id, attname, doc.rev)
             attachments[attname] = JSON::Any.new({
               "content_type" => JSON::Any.new(att[:content_type]),
               "data"         => JSON::Any.new(Base64.strict_encode(att[:data])),
@@ -324,7 +359,12 @@ module CouchDB
 
       private def execute(request : ::HTTP::Request) : ::HTTP::Client::Response
         @request_interceptor.try(&.call(request))
-        resp = client.exec(request)
+        http = client
+        resp = begin
+          http.exec(request)
+        ensure
+          http.close
+        end
         @response_interceptor.try(&.call(resp)) || resp
       end
 
@@ -353,7 +393,10 @@ module CouchDB
       private def client : ::HTTP::Client
         uri = URI.parse(@base_url)
         tls = @tls
-        tls ? ::HTTP::Client.new(uri, tls: tls) : ::HTTP::Client.new(uri)
+        http = tls ? ::HTTP::Client.new(uri, tls: tls) : ::HTTP::Client.new(uri)
+        http.connect_timeout = connect_timeout
+        http.read_timeout = read_timeout
+        http
       end
 
       private def default_headers : ::HTTP::Headers

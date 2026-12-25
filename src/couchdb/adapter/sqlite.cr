@@ -1,4 +1,5 @@
 require "base64"
+require "digest/md5"
 require "db"
 require "sqlite3"
 require "./base"
@@ -11,18 +12,32 @@ module CouchDB
     # available without any network connection. Use `":memory:"` for a transient
     # in-memory database (useful for testing).
     #
-    # Four tables underpin the adapter:
-    # - `docs` — every revision of every document (enables `revs_diff`)
-    # - `revs` — parent-revision linkage tree
+    # These tables underpin the adapter:
+    # - `docs` — every stored revision of every document; `leaf` marks revisions
+    #   without a successor, `winner` the one leaf that `get` returns
+    # - `revs` — parent-revision linkage, including ancestors whose body is unknown
     # - `local_docs` — `_local/` documents (checkpoints, never replicated)
     # - `update_seq` — append-only sequence log; ROWID is the `update_seq`
+    # - `attachments` — attachment bytes keyed by document, name and digest
+    # - `meta` — persistent database UUID used to identify replication checkpoints
     #
-    # The winning revision for a given document is the one with the highest
-    # `seq` value. Deleted documents are soft-deleted (a `deleted=1` row is
-    # stored) so their revision history remains available for replication.
+    # The winning revision is chosen like CouchDB does: live leaves before deleted
+    # ones, then the highest generation, then the highest revision hash. Replicas
+    # holding the same revisions therefore agree on the winner. Deleted documents
+    # are kept as tombstones (`deleted=1`) so the deletion can be replicated.
     class SQLite
       include Adapter
 
+      # Schema version stored in `PRAGMA user_version`.
+      SCHEMA_VERSION = 1
+
+      # Number of ancestors reported in `_revisions` (CouchDB's default `revs_limit`).
+      REVS_LIMIT = 1000
+
+      # Number of changes `changes_feed` reads at a time.
+      CHANGES_BATCH_SIZE = 100
+
+      # Base tables as created by v0.3; `MIGRATION_V1` upgrades them.
       SCHEMA = <<-SQL
         CREATE TABLE IF NOT EXISTS docs (
           id      TEXT    NOT NULL,
@@ -61,8 +76,42 @@ module CouchDB
         );
         SQL
 
+      # v0.3 replicated revisions without their ancestry, so leaves cannot be derived
+      # from `revs` for existing rows. The latest row per document, which v0.3 treated
+      # as the winner, becomes the only leaf: visible state does not change.
+      MIGRATION_V1 = <<-SQL
+        ALTER TABLE docs ADD COLUMN leaf INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE docs ADD COLUMN winner INTEGER NOT NULL DEFAULT 0;
+        UPDATE docs SET leaf = 1, winner = 1
+          WHERE seq = (SELECT MAX(d.seq) FROM docs d WHERE d.id = docs.id);
+        CREATE UNIQUE INDEX idx_docs_winner ON docs(id) WHERE winner = 1;
+        CREATE INDEX idx_docs_seq ON docs(seq);
+        CREATE INDEX idx_revs_parent ON revs(id, parent_rev);
+
+        CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+
+        ALTER TABLE attachments RENAME TO attachments_v0;
+        CREATE TABLE attachments (
+          doc_id       TEXT NOT NULL,
+          name         TEXT NOT NULL,
+          digest       TEXT NOT NULL DEFAULT '',
+          content_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+          data         BLOB NOT NULL,
+          PRIMARY KEY (doc_id, name, digest)
+        );
+        INSERT INTO attachments (doc_id, name, content_type, data)
+          SELECT doc_id, name, content_type, data FROM attachments_v0;
+        DROP TABLE attachments_v0;
+        SQL
+
+      private alias Conn = DB::Database | DB::Connection
+
       @db : DB::Database
       @db_name : String
+
+      # Stable identity of this database file, used to derive checkpoint IDs.
+      # A deleted and recreated file gets a new one and is fully resynced.
+      getter replication_id : String = ""
 
       # Opens (or creates) a SQLite3 database at *path*.
       #
@@ -78,6 +127,7 @@ module CouchDB
         # Use path as db_name for stable checkpoint IDs; random suffix for :memory:
         @db_name = path == ":memory:" ? "sqlite_#{Random::Secure.hex(8)}" : path
         migrate!
+        @replication_id = "sqlite:#{@db.scalar("SELECT value FROM meta WHERE key = 'uuid'").as(String)}"
       end
 
       # Closes the underlying database connection pool.
@@ -87,88 +137,54 @@ module CouchDB
 
       # SQLite implementation of `Adapter#info`. See `Adapter#info` for the contract.
       def info : NamedTuple(db_name: String, doc_count: Int64, update_seq: Int64)
-        doc_count = @db.scalar(<<-SQL).as(Int64)
-          SELECT COUNT(*) FROM (
-            SELECT d.id FROM docs d
-            INNER JOIN (
-              SELECT id, MAX(seq) AS max_seq FROM docs GROUP BY id
-            ) w ON d.id = w.id AND d.seq = w.max_seq
-            WHERE d.deleted = 0
-          )
-          SQL
+        doc_count = @db.scalar("SELECT COUNT(*) FROM docs WHERE winner = 1 AND deleted = 0").as(Int64)
         last_seq = @db.scalar("SELECT COALESCE(MAX(seq), 0) FROM update_seq").as(Int64)
         {db_name: @db_name, doc_count: doc_count, update_seq: last_seq}
       end
 
       # SQLite implementation of `Adapter#get`. See `Adapter#get` for the contract.
       def get(id : String) : Document
-        row = winning_rev_row(id)
-        raise NotFound.new(id) unless row
-        _id_val, _rev, _seq, deleted, body = row
-        raise NotFound.new(id) if deleted == 1
-        parse_doc(body)
+        live_winner(@db, id)
       end
 
       # SQLite implementation of `Adapter#put`. See `Adapter#put` for the contract.
+      #
+      # `doc.rev` may name any leaf, so a losing conflict revision can be updated too.
+      # A deleted document can be recreated without a `rev`.
       def put(doc : Document) : NamedTuple(ok: Bool, id: String, rev: String)
-        id = doc.id
-        raise BadRequest.new("Missing _id") if id.empty?
-
-        existing_rev = begin
-          winning_rev_for(id)
-        rescue NotFound
-          nil
-        end
-
-        provided_rev = doc.rev
-
-        if existing_rev
-          raise Conflict.new(id, provided_rev || "") if provided_rev != existing_rev
-        else
-          raise Conflict.new(id, provided_rev || "") if provided_rev && !provided_rev.empty?
-        end
-
-        new_rev = doc.next_rev
-        store_doc(id, new_rev, doc, deleted: false, parent_rev: existing_rev)
-        {ok: true, id: id, rev: new_rev}
+        raise BadRequest.new("Missing _id") if doc.id.empty?
+        rev = with_tx { |cnn| write_edit(cnn, doc) }
+        raise Conflict.new(doc.id, doc.rev || "") unless rev
+        {ok: true, id: doc.id, rev: rev}
       end
 
       # SQLite implementation of `Adapter#remove`. See `Adapter#remove` for the contract.
+      #
+      # *rev* may name any live leaf; removing a losing one resolves that conflict.
       def remove(id : String, rev : String) : NamedTuple(ok: Bool)
-        existing = get(id)
-        existing_rev = existing.rev || ""
-        raise Conflict.new(id, rev) if rev != existing_rev
-
-        existing.deleted = true
-        new_rev = existing.next_rev
-        store_doc(id, new_rev, existing, deleted: true, parent_rev: existing_rev)
+        with_tx do |cnn|
+          existing = live_leaf(cnn, id, rev)
+          existing.deleted = true
+          store_doc(cnn, existing, existing.next_rev, [rev])
+        end
         {ok: true}
       end
 
       # SQLite implementation of `Adapter#bulk_docs`. See `Adapter#bulk_docs` for the contract.
       def bulk_docs(docs : Array(Document), new_edits : Bool = true) : Array(NamedTuple(id: String, rev: String, ok: Bool))
-        results = [] of NamedTuple(id: String, rev: String, ok: Bool)
-
-        # Use explicit BEGIN/COMMIT so inner queries can reuse the single connection
-        # (crystal-db's @db.transaction {} holds the connection for the whole block)
-        @db.exec("BEGIN")
-        begin
-          docs.each do |doc|
-            id = doc.id
-            raise BadRequest.new("Missing _id") if id.empty?
+        with_tx do |cnn|
+          docs.map do |doc|
+            raise BadRequest.new("Missing _id") if doc.id.empty?
             if new_edits
-              results << bulk_docs_new_edit(doc, id)
+              rev = write_edit(cnn, doc)
+              {id: doc.id, rev: rev || doc.rev || "", ok: !rev.nil?}
             else
-              results << bulk_docs_replication(doc, id)
+              rev = doc.rev || raise BadRequest.new("Missing _rev for new_edits=false")
+              store_doc(cnn, doc, rev, ancestors_of(doc))
+              {id: doc.id, rev: rev, ok: true}
             end
           end
-          @db.exec("COMMIT")
-        rescue ex
-          @db.exec("ROLLBACK")
-          raise ex
         end
-
-        results
       end
 
       # SQLite implementation of `Adapter#all_docs`. See `Adapter#all_docs` for the contract.
@@ -179,7 +195,7 @@ module CouchDB
         rows: Array(JSON::Any))
         # total_rows is always the unfiltered count — matches CouchDB behaviour
         total = @db.scalar(
-          "SELECT COUNT(DISTINCT id) FROM docs WHERE deleted = 0"
+          "SELECT COUNT(*) FROM docs WHERE winner = 1 AND deleted = 0"
         ).as(Int64)
 
         limit_val = limit || -1
@@ -194,6 +210,9 @@ module CouchDB
       end
 
       # SQLite implementation of `Adapter#changes`. See `Adapter#changes` for the contract.
+      #
+      # Like CouchDB with `style=all_docs`: each document appears once, at its latest
+      # sequence, and `changes` lists every leaf revision starting with the winner.
       def changes(since : String = "0", limit : Int32? = nil, include_docs : Bool = false) : NamedTuple(
         last_seq: String,
         results: Array(JSON::Any))
@@ -201,12 +220,13 @@ module CouchDB
         limit_val = limit || -1
 
         sql = <<-SQL
-          SELECT u.seq, u.doc_id, u.doc_rev, d.deleted, d.body
-          FROM update_seq u
-          JOIN docs d ON d.id = u.doc_id AND d.rev = u.doc_rev
-          WHERE u.seq > ?
-          ORDER BY u.seq ASC
-          LIMIT ?
+          SELECT s.seq, w.id, w.rev, w.deleted, w.body,
+                 (SELECT GROUP_CONCAT(l.rev) FROM docs l WHERE l.id = w.id AND l.leaf = 1)
+          FROM (
+            SELECT id, MAX(seq) AS seq FROM docs WHERE seq > ? GROUP BY id ORDER BY 2 LIMIT ?
+          ) s
+          JOIN docs w ON w.id = s.id AND w.winner = 1
+          ORDER BY s.seq
           SQL
 
         results = [] of JSON::Any
@@ -219,9 +239,11 @@ module CouchDB
             doc_rev = result_set.read(String)
             deleted = result_set.read(Int64) == 1
             body = result_set.read(String)
+            others = result_set.read(String).split(',').reject(doc_rev)
+            others.sort_by! { |rev| {DocumentHelper.rev_num(rev), rev} }.reverse!
 
             last_seq = seq
-            results << build_change_json(seq, doc_id, doc_rev, deleted, body, include_docs)
+            results << build_change_json(seq, doc_id, [doc_rev] + others, deleted, body, include_docs)
           end
         end
 
@@ -231,31 +253,15 @@ module CouchDB
       # SQLite implementation of `Adapter#changes_feed`. See `Adapter#changes_feed` for the contract.
       def changes_feed(since : String = "0", heartbeat : Int32 = 1000,
                        include_docs : Bool = false, & : JSON::Any -> _)
-        current_seq = since.to_i64? || 0_i64
+        current_seq = since
 
         loop do
-          sql = <<-SQL
-            SELECT u.seq, u.doc_id, u.doc_rev, d.deleted, d.body
-            FROM update_seq u
-            JOIN docs d ON d.id = u.doc_id AND d.rev = u.doc_rev
-            WHERE u.seq > ?
-            ORDER BY u.seq ASC
-            SQL
-
-          @db.query(sql, current_seq) do |result_set|
-            result_set.each do
-              seq = result_set.read(Int64)
-              doc_id = result_set.read(String)
-              doc_rev = result_set.read(String)
-              deleted = result_set.read(Int64) == 1
-              body = result_set.read(String)
-
-              current_seq = seq
-              yield build_change_json(seq, doc_id, doc_rev, deleted, body, include_docs)
-            end
-          end
-
-          sleep heartbeat.milliseconds
+          # Read a batch before yielding: the block may use this database, and there
+          # is only one connection.
+          batch = changes(current_seq, CHANGES_BATCH_SIZE, include_docs)
+          batch[:results].each { |change| yield change }
+          current_seq = batch[:last_seq]
+          sleep heartbeat.milliseconds if batch[:results].size < CHANGES_BATCH_SIZE
         end
       end
 
@@ -266,7 +272,7 @@ module CouchDB
         id_revs.each do |id, revs|
           missing = revs.reject do |rev|
             @db.scalar(
-              "SELECT COUNT(*) FROM docs WHERE id = ? AND rev = ?", id, rev
+              "SELECT COUNT(*) FROM revs WHERE id = ? AND rev = ?", id, rev
             ).as(Int64) > 0
           end
 
@@ -277,6 +283,8 @@ module CouchDB
       end
 
       # SQLite implementation of `Adapter#bulk_get`. See `Adapter#bulk_get` for the contract.
+      #
+      # Each document carries its ancestry in `_revisions` and its attachments inline.
       def bulk_get(id_revs : Array(NamedTuple(id: String, rev: String))) : Array(Document)
         docs = [] of Document
 
@@ -288,6 +296,7 @@ module CouchDB
           )
           next unless row
           doc = parse_doc(row)
+          doc["_revisions"] = revisions_json(pair[:id], pair[:rev])
           inline_attachment_stubs(doc)
           docs << doc
         end
@@ -328,11 +337,9 @@ module CouchDB
 
       # SQLite implementation of `Adapter#get_attachment`. See `Adapter#get_attachment` for the contract.
       def get_attachment(id : String, attname : String) : NamedTuple(data: Bytes, content_type: String)
-        get(id) # raises NotFound if document missing or deleted
-        row = @db.query_one?(
-          "SELECT content_type, data FROM attachments WHERE doc_id = ? AND name = ?",
-          id, attname, as: {String, Bytes}
-        )
+        doc = get(id) # raises NotFound if document missing or deleted
+        meta = doc["_attachments"]?.try(&.as_h?).try(&.[attname]?)
+        row = meta && attachment_row(@db, id, attname, meta)
         raise NotFound.new("#{id}/#{attname}") unless row
         ct, data = row
         {data: data, content_type: ct}
@@ -341,43 +348,23 @@ module CouchDB
       # SQLite implementation of `Adapter#put_attachment`. See `Adapter#put_attachment` for the contract.
       def put_attachment(id : String, attname : String, rev : String,
                          data : Bytes, content_type : String) : NamedTuple(ok: Bool, id: String, rev: String)
-        existing = get(id) # raises NotFound if missing/deleted
-        raise Conflict.new(id, rev) if existing.rev != rev
-
-        attaches = existing["_attachments"]?.try(&.as_h?) || {} of String => JSON::Any
-        attaches[attname] = JSON::Any.new({
-          "content_type" => JSON::Any.new(content_type),
-          "length"       => JSON::Any.new(data.size.to_i64),
-          "stub"         => JSON::Any.new(true),
-        } of String => JSON::Any)
-        existing["_attachments"] = JSON::Any.new(attaches)
-
-        new_rev = existing.next_rev
-        store_doc(id, new_rev, existing, deleted: false, parent_rev: rev)
-        @db.exec(
-          "INSERT OR REPLACE INTO attachments (doc_id, name, content_type, data) VALUES (?, ?, ?, ?)",
-          id, attname, content_type, data
-        )
+        new_rev = edit_attachments(id, rev) do |attachments|
+          attachments[attname] = JSON::Any.new({
+            "content_type" => JSON::Any.new(content_type),
+            "data"         => JSON::Any.new(Base64.strict_encode(data)),
+          } of String => JSON::Any)
+        end
         {ok: true, id: id, rev: new_rev}
       end
 
       # SQLite implementation of `Adapter#delete_attachment`. See `Adapter#delete_attachment` for the contract.
       def delete_attachment(id : String, attname : String, rev : String) : NamedTuple(ok: Bool, id: String, rev: String)
-        existing = get(id) # raises NotFound if missing/deleted
-        raise Conflict.new(id, rev) if existing.rev != rev
-
-        attaches = existing["_attachments"]?.try(&.as_h?) || {} of String => JSON::Any
-        attaches.delete(attname)
-        existing["_attachments"] = JSON::Any.new(attaches)
-
-        new_rev = existing.next_rev
-        store_doc(id, new_rev, existing, deleted: false, parent_rev: rev)
-        @db.exec("DELETE FROM attachments WHERE doc_id = ? AND name = ?", id, attname)
+        new_rev = edit_attachments(id, rev, &.delete(attname))
         {ok: true, id: id, rev: new_rev}
       end
 
       private def all_docs_sql(startkey : String?, endkey : String?) : {String, Array(DB::Any)}
-        conditions = [] of String
+        conditions = ["d.winner = 1", "d.deleted = 0"]
         params = [] of DB::Any
         if startkey
           conditions << "d.id >= ?"
@@ -387,27 +374,23 @@ module CouchDB
           conditions << "d.id <= ?"
           params << endkey
         end
-        where = conditions.empty? ? "" : "WHERE #{conditions.join(" AND ")}"
         sql = <<-SQL
           SELECT d.id, d.rev, d.body
           FROM docs d
-          INNER JOIN (
-            SELECT id, MAX(seq) AS max_seq FROM docs WHERE deleted = 0 GROUP BY id
-          ) w ON d.id = w.id AND d.seq = w.max_seq
-          #{where}
+          WHERE #{conditions.join(" AND ")}
           ORDER BY d.id
           LIMIT ? OFFSET ?
           SQL
         {sql, params}
       end
 
-      private def build_change_json(seq : Int64, doc_id : String, doc_rev : String,
+      private def build_change_json(seq : Int64, doc_id : String, revs : Array(String),
                                     deleted : Bool, body : String,
                                     include_docs : Bool) : JSON::Any
         entry = {
           "seq"     => JSON::Any.new(seq.to_s),
           "id"      => JSON::Any.new(doc_id),
-          "changes" => JSON::Any.new([JSON::Any.new({"rev" => JSON::Any.new(doc_rev)} of String => JSON::Any)] of JSON::Any),
+          "changes" => JSON::Any.new(revs.map { |rev| JSON::Any.new({"rev" => JSON::Any.new(rev)} of String => JSON::Any) }),
         } of String => JSON::Any
         entry["deleted"] = JSON::Any.new(true) if deleted
         entry["doc"] = JSON.parse(body) if include_docs
@@ -432,123 +415,230 @@ module CouchDB
         end
       end
 
-      private def bulk_docs_new_edit(doc : Document, id : String) : NamedTuple(id: String, rev: String, ok: Bool)
-        deleted = doc.deleted?
-        existing_rev = begin
-          winning_rev_for(id)
-        rescue NotFound
-          nil
-        end
-        provided_rev = doc.rev
-        if existing_rev
-          return {id: id, rev: provided_rev || "", ok: false} if provided_rev != existing_rev
-        else
-          return {id: id, rev: provided_rev, ok: false} if provided_rev && !provided_rev.empty?
-        end
-        new_rev = doc.next_rev
-        store_doc(id, new_rev, doc, deleted: deleted, parent_rev: existing_rev)
-        {id: id, rev: new_rev, ok: true}
-      end
-
-      private def bulk_docs_replication(doc : Document, id : String) : NamedTuple(id: String, rev: String, ok: Bool)
-        deleted = doc.deleted?
-        rev = doc.rev || raise BadRequest.new("Missing _rev for new_edits=false")
-        parent_rev = doc.json_unmapped["_revisions"]?.try(&.as_h?).try do |rev_map|
-          ids = rev_map["ids"]?.try(&.as_a?)
-          start = rev_map["start"]?.try(&.as_i?)
-          if ids && start && ids.size > 1
-            "#{start - 1}-#{ids[1].as_s}"
+      # Runs the block in a transaction on the single pooled connection. Everything
+      # inside must use the yielded connection; `@db` would wait for it forever.
+      private def with_tx(&)
+        @db.using_connection do |cnn|
+          cnn.exec("BEGIN IMMEDIATE")
+          begin
+            result = yield cnn
+            cnn.exec("COMMIT")
+            result
+          rescue ex
+            cnn.exec("ROLLBACK")
+            raise ex
           end
         end
-        store_doc(id, rev, doc, deleted: deleted, parent_rev: parent_rev)
-        {id: id, rev: rev, ok: true}
       end
 
       private def migrate!
-        SCHEMA.split(";").each do |stmt|
-          s = stmt.strip
-          @db.exec(s) unless s.empty?
+        exec_all(@db, SCHEMA)
+        with_tx do |cnn|
+          version = cnn.scalar("PRAGMA user_version").as(Int64)
+          if version > SCHEMA_VERSION
+            raise Error.new("#{@db_name} uses schema version #{version}, newer than the supported #{SCHEMA_VERSION}")
+          end
+          if version < 1
+            exec_all(cnn, MIGRATION_V1)
+            cnn.exec("INSERT INTO meta (key, value) VALUES ('uuid', ?)", Random::Secure.hex(16))
+            cnn.exec("PRAGMA user_version = #{SCHEMA_VERSION}")
+          end
         end
       end
 
-      private def winning_rev_row(id : String)
-        @db.query_one?(
-          <<-SQL,
-            SELECT d.id, d.rev, d.seq, d.deleted, d.body
-            FROM docs d
-            INNER JOIN (
-              SELECT id, MAX(seq) AS max_seq FROM docs WHERE id = ? GROUP BY id
-            ) w ON d.id = w.id AND d.seq = w.max_seq
-            SQL
-          id, as: {String, String, Int64, Int64, String}
-        )
+      private def exec_all(cnn : Conn, sql : String)
+        sql.split(";").each do |stmt|
+          cnn.exec(stmt) unless stmt.blank?
+        end
       end
 
-      private def winning_rev_for(id : String) : String
-        row = @db.query_one?(
-          <<-SQL,
-            SELECT d.rev
-            FROM docs d
-            INNER JOIN (
-              SELECT id, MAX(seq) AS max_seq FROM docs WHERE id = ? GROUP BY id
-            ) w ON d.id = w.id AND d.seq = w.max_seq
-            SQL
-          id, as: String
+      # Raises `NotFound` when the document is missing or deleted.
+      private def live_winner(cnn : Conn, id : String) : Document
+        body = cnn.query_one?(
+          "SELECT body FROM docs WHERE id = ? AND winner = 1 AND deleted = 0", id, as: String
         )
-        raise NotFound.new(id) unless row
-        row
+        raise NotFound.new(id) unless body
+        parse_doc(body)
       end
 
-      private def extract_inline_attachments(id : String, doc : Document)
-        raw = doc["_attachments"]?.try(&.as_h?) || return
-        updated = false
+      # Fetches the live leaf *rev*. Raises `NotFound` when the document is missing or
+      # deleted, `Conflict` when *rev* is not a live leaf of it.
+      private def live_leaf(cnn : Conn, id : String, rev : String) : Document
+        winner = live_winner(cnn, id)
+        return winner if winner.rev == rev
+        body = cnn.query_one?(
+          "SELECT body FROM docs WHERE id = ? AND rev = ? AND leaf = 1 AND deleted = 0", id, rev, as: String
+        )
+        raise Conflict.new(id, rev) unless body
+        parse_doc(body)
+      end
 
-        raw.each do |attname, meta|
-          meta_h = meta.as_h? || next
-          inline_data = meta_h["data"]?.try(&.as_s?) || next
+      # Stores *doc* as a new revision and returns it, or `nil` on a conflict.
+      private def write_edit(cnn : Conn, doc : Document) : String?
+        parent = doc.rev.presence
+        if parent
+          leaf = cnn.query_one?("SELECT 1 FROM docs WHERE id = ? AND rev = ? AND leaf = 1", doc.id, parent, as: Int64)
+          return unless leaf
+        elsif winner = cnn.query_one?("SELECT rev, deleted FROM docs WHERE id = ? AND winner = 1", doc.id, as: {String, Int64})
+          parent, deleted = winner
+          return if deleted == 0
+        end
 
-          bytes = Base64.decode(inline_data)
-          ct = meta_h["content_type"]?.try(&.as_s?) || "application/octet-stream"
+        edited = clone_doc(doc)
+        edited.rev = parent
+        rev = edited.next_rev
+        store_doc(cnn, edited, rev, [parent].compact)
+        rev
+      end
 
-          @db.exec(
-            "INSERT OR REPLACE INTO attachments (doc_id, name, content_type, data) VALUES (?, ?, ?, ?)",
-            id, attname, ct, bytes
+      private def edit_attachments(id : String, rev : String, &) : String
+        with_tx do |cnn|
+          existing = live_leaf(cnn, id, rev)
+          attachments = existing["_attachments"]?.try(&.as_h?) || {} of String => JSON::Any
+          yield attachments
+          existing["_attachments"] = JSON::Any.new(attachments)
+          new_rev = existing.next_rev
+          store_doc(cnn, existing, new_rev, [rev])
+          new_rev
+        end
+      end
+
+      # Ancestor revisions named by the document's `_revisions`, newest first.
+      private def ancestors_of(doc : Document) : Array(String)
+        revisions = doc["_revisions"]?.try(&.as_h?)
+        ids = revisions.try(&.["ids"]?).try(&.as_a?)
+        start = revisions.try(&.["start"]?).try(&.as_i?)
+        return [] of String unless ids && start
+        ids.skip(1).map_with_index(1) { |hash, i| "#{start - i}-#{hash.as_s}" }
+      end
+
+      private def revisions_json(id : String, rev : String) : JSON::Any
+        revs = @db.query_all(<<-SQL, rev, id, REVS_LIMIT - 1, as: String)
+          WITH RECURSIVE chain(rev, depth) AS (
+            SELECT ?, 0
+            UNION ALL
+            SELECT r.parent_rev, c.depth + 1
+            FROM chain c JOIN revs r ON r.id = ? AND r.rev = c.rev
+            WHERE r.parent_rev IS NOT NULL AND c.depth < ?
           )
-
-          raw[attname] = JSON::Any.new({
-            "content_type" => JSON::Any.new(ct),
-            "length"       => JSON::Any.new(bytes.size.to_i64),
-            "stub"         => JSON::Any.new(true),
-          } of String => JSON::Any)
-          updated = true
-        end
-
-        doc["_attachments"] = JSON::Any.new(raw) if updated
+          SELECT rev FROM chain ORDER BY depth
+          SQL
+        JSON::Any.new({
+          "start" => JSON::Any.new(DocumentHelper.rev_num(rev).to_i64),
+          "ids"   => JSON::Any.new(revs.map { |entry| JSON::Any.new(entry.split("-", 2).last) }),
+        } of String => JSON::Any)
       end
 
-      private def store_doc(id : String, rev : String, doc : Document, deleted : Bool, parent_rev : String?)
-        extract_inline_attachments(id, doc)
-        # Clone to set the canonical id/rev without mutating the caller's document
-        stored = Document.from_json(doc.to_json)
-        stored.id = id
-        stored.rev = rev
-        body = stored.to_json
+      # Stores *doc* as revision *rev* descending from *ancestors* (newest first) and
+      # re-elects the winner. *doc* itself is not modified.
+      private def store_doc(cnn : Conn, doc : Document, rev : String, ancestors : Array(String))
+        id = doc.id
+        link_ancestors(cnn, id, rev, ancestors)
 
-        # Insert into update_seq first to get the AUTOINCREMENT seq
-        @db.exec(
-          "INSERT INTO update_seq (doc_id, doc_rev) VALUES (?, ?)",
-          id, rev
-        )
-        seq = @db.scalar("SELECT last_insert_rowid()").as(Int64)
+        known = cnn.scalar("SELECT COUNT(*) FROM docs WHERE id = ? AND rev = ?", id, rev).as(Int64) > 0
+        unless known
+          stored = clone_doc(doc)
+          stored.rev = rev
+          stored.json_unmapped.delete("_revisions")
+          extract_inline_attachments(cnn, stored)
 
-        @db.exec(
-          "INSERT OR REPLACE INTO docs (id, rev, seq, deleted, body) VALUES (?, ?, ?, ?, ?)",
-          id, rev, seq, deleted ? 1 : 0, body
-        )
+          seq = cnn.exec("INSERT INTO update_seq (doc_id, doc_rev) VALUES (?, ?)", id, rev).last_insert_id
+          cnn.exec(<<-SQL, id, rev, seq, stored.deleted? ? 1 : 0, stored.to_json, id, rev)
+            INSERT INTO docs (id, rev, seq, deleted, body, leaf)
+            VALUES (?, ?, ?, ?, ?, NOT EXISTS (SELECT 1 FROM revs WHERE id = ? AND parent_rev = ?))
+            SQL
+        end
 
-        @db.exec(
-          "INSERT OR IGNORE INTO revs (id, rev, parent_rev) VALUES (?, ?, ?)",
-          id, rev, parent_rev
+        elect_winner(cnn, id)
+        prune_attachments(cnn, id)
+      end
+
+      # Records the chain *rev* → *ancestors* in `revs` and clears their `leaf` flag.
+      private def link_ancestors(cnn : Conn, id : String, rev : String, ancestors : Array(String))
+        chain = [rev] + ancestors
+        chain.each_with_index do |entry, i|
+          cnn.exec("UPDATE docs SET leaf = 0 WHERE id = ? AND rev = ? AND leaf = 1", id, entry) if i > 0
+          known_parent = cnn.query_one?("SELECT parent_rev FROM revs WHERE id = ? AND rev = ?", id, entry, as: String?)
+          break if known_parent # everything older is already linked
+          cnn.exec(<<-SQL, id, entry, chain[i + 1]?)
+            INSERT INTO revs (id, rev, parent_rev) VALUES (?, ?, ?)
+            ON CONFLICT (id, rev) DO UPDATE SET parent_rev = excluded.parent_rev
+            SQL
+        end
+      end
+
+      private def elect_winner(cnn : Conn, id : String)
+        cnn.exec("UPDATE docs SET winner = 0 WHERE id = ? AND winner = 1", id)
+        cnn.exec(<<-SQL, id, id)
+          UPDATE docs SET winner = 1 WHERE id = ? AND rev = (
+            SELECT rev FROM docs WHERE id = ? AND leaf = 1
+            ORDER BY deleted, CAST(rev AS INTEGER) DESC, rev DESC LIMIT 1
+          )
+          SQL
+      end
+
+      private def clone_doc(doc : Document) : Document
+        Document.from_json(doc.to_json)
+      end
+
+      # Moves inline attachment data of *doc* into the `attachments` table, leaving
+      # stubs whose `digest` identifies the bytes.
+      private def extract_inline_attachments(cnn : Conn, doc : Document)
+        attachments = doc["_attachments"]?.try(&.as_h?) || return
+
+        attachments.each do |name, meta|
+          fields = meta.as_h? || next
+          if inline_data = fields["data"]?.try(&.as_s?)
+            bytes = Base64.decode(inline_data)
+            type = fields["content_type"]?.try(&.as_s?) || "application/octet-stream"
+            digest = "md5-#{Digest::MD5.base64digest(bytes)}"
+            cnn.exec(<<-SQL, doc.id, name, digest, type, bytes)
+              INSERT OR REPLACE INTO attachments (doc_id, name, digest, content_type, data)
+              VALUES (?, ?, ?, ?, ?)
+              SQL
+            attachments[name] = JSON::Any.new({
+              "content_type" => JSON::Any.new(type),
+              "digest"       => JSON::Any.new(digest),
+              "length"       => JSON::Any.new(bytes.size.to_i64),
+              "stub"         => JSON::Any.new(true),
+            } of String => JSON::Any)
+          elsif !fields.has_key?("digest")
+            # A hand-written stub refers to the attachment by name only.
+            digest = cnn.query_one?(
+              "SELECT digest FROM attachments WHERE doc_id = ? AND name = ? ORDER BY rowid DESC LIMIT 1",
+              doc.id, name, as: String
+            )
+            fields["digest"] = JSON::Any.new(digest) if digest.presence
+          end
+        end
+      end
+
+      # Deletes attachment bytes that no leaf revision refers to any more.
+      private def prune_attachments(cnn : Conn, id : String)
+        blobs = cnn.query_all("SELECT name, digest FROM attachments WHERE doc_id = ?", id, as: {String, String})
+        return if blobs.empty?
+
+        used = Set({String, String}).new
+        cnn.query_all("SELECT body FROM docs WHERE id = ? AND leaf = 1", id, as: String).each do |body|
+          parse_doc(body)["_attachments"]?.try(&.as_h?).try &.each do |name, meta|
+            used << {name, stub_digest(meta)}
+          end
+        end
+        blobs.each do |name, digest|
+          next if used.includes?({name, digest})
+          cnn.exec("DELETE FROM attachments WHERE doc_id = ? AND name = ? AND digest = ?", id, name, digest)
+        end
+      end
+
+      # Attachments stored by v0.3 have neither a digest in the stub nor in the table.
+      private def stub_digest(meta : JSON::Any) : String
+        meta.as_h?.try(&.["digest"]?).try(&.as_s?) || ""
+      end
+
+      private def attachment_row(cnn : Conn, id : String, name : String, meta : JSON::Any) : {String, Bytes}?
+        cnn.query_one?(
+          "SELECT content_type, data FROM attachments WHERE doc_id = ? AND name = ? AND digest = ?",
+          id, name, stub_digest(meta), as: {String, Bytes}
         )
       end
 
@@ -576,10 +666,7 @@ module CouchDB
           next if meta_h["data"]?                     # already inlined
           next unless meta_h["stub"]?.try(&.as_bool?) # not a stub
 
-          row = @db.query_one?(
-            "SELECT content_type, data FROM attachments WHERE doc_id = ? AND name = ?",
-            doc.id, attname, as: {String, Bytes}
-          )
+          row = attachment_row(@db, doc.id, attname, meta)
           next unless row
           ct, data = row
 
