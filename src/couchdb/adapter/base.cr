@@ -16,6 +16,15 @@ module CouchDB
     # Returns database metadata: name, live document count, and latest update sequence.
     abstract def info : NamedTuple(db_name: String, doc_count: Int64, update_seq: Int64)
 
+    # Stable identifier of this database, used to derive replication checkpoint IDs.
+    #
+    # Two different databases must not share an identifier, or replication may skip
+    # changes. Custom adapters should override the default when `info[:db_name]` is
+    # not unique.
+    def replication_id : String
+      info[:db_name]
+    end
+
     # Fetches the winning revision of a document by ID.
     # Raises `NotFound` if the document is absent or has been deleted.
     abstract def get(id : String) : Document
@@ -54,6 +63,8 @@ module CouchDB
     #
     # `since` is the last sequence number already seen (use `"0"` to fetch all changes).
     # Pass `include_docs: true` to embed full document bodies in each change entry.
+    # Each document appears once, at its latest sequence; its `changes` array lists all
+    # leaf revisions, winner first. The others are conflicts or already deleted.
     abstract def changes(since : String, limit : Int32?, include_docs : Bool) : NamedTuple(
       last_seq: String,
       results: Array(JSON::Any))
@@ -75,7 +86,8 @@ module CouchDB
     # Fetches specific `{id, rev}` pairs in bulk.
     #
     # Returns only documents that were found; missing pairs are silently skipped.
-    # Used internally by the replication engine after `revs_diff`.
+    # Used internally by the replication engine after `revs_diff`. Documents carry their
+    # ancestry in `_revisions`; without it the target would store updates as conflicts.
     abstract def bulk_get(id_revs : Array(NamedTuple(id: String, rev: String))) : Array(Document)
 
     # Reads a `_local/` checkpoint document by ID.

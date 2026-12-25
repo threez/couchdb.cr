@@ -5,16 +5,16 @@ module CouchDB
   # remote CouchDB in both directions. All reads operate on the local store for
   # low latency and offline capability.
   #
-  # Checkpoints are stored on the remote adapter only (`_local/` documents),
-  # so the local file can be deleted and recreated without losing sync progress.
+  # The local file can be deleted at any time; the next start pulls everything again.
+  # Local changes that were not pushed yet are lost with it.
   #
   # Two write modes are available:
   #
   # - **local** (default): `put`/`remove` write to local SQLite; background
   #   fibers push changes to the remote and pull remote changes down.
-  # - **upstream**: `put`/`remove` write to the remote and block until the
-  #   change has been replicated to local (via the pull fiber). Reads always
-  #   come from local.
+  # - **upstream**: all document and attachment writes go to the remote and block
+  #   until the change has been replicated to local (via the pull fiber). Reads
+  #   always come from local.
   #
   # Use `Database.local_replica` to create instances.
   #
@@ -35,9 +35,13 @@ module CouchDB
     UPSTREAM_WAIT_TIMEOUT  = 5000.milliseconds
     SYNC_INITIAL_BACKOFF   = 1.second
     SYNC_MAX_BACKOFF       = 60.seconds
+    # How long `close` waits for a replication run in progress.
+    CLOSE_TIMEOUT = 5.seconds
 
     @remote : Database
-    @running : Bool
+    @stop = Channel(Nil).new
+    @done = Channel(Nil).new(2)
+    @sync_fibers = [] of Fiber
     @write_upstream : Bool
     @on_sync_error : SyncErrorCallback?
     @sync_initial_backoff : Time::Span
@@ -59,11 +63,46 @@ module CouchDB
     )
       super(local_path)
       @remote = Database.new(remote_url)
-      @running = true
       @write_upstream = write_upstream
       @sync_initial_backoff = sync_initial_backoff
       @sync_max_backoff = sync_max_backoff
       start_sync(heartbeat)
+    end
+
+    # -------------------------------------------------------------------------
+    # Remote configuration
+    # -------------------------------------------------------------------------
+
+    # Assigns the TLS client context used for the remote. See `Database#tls=`.
+    def tls=(ctx : OpenSSL::SSL::Context::Client)
+      @remote.tls = ctx
+    end
+
+    # Sets Bearer token authentication for the remote. See `Database#bearer_token=`.
+    def bearer_token=(token : String)
+      @remote.bearer_token = token
+    end
+
+    # Registers a before-request interceptor for the remote.
+    def on_request(&block : ::HTTP::Request -> Nil)
+      @remote.on_request { |req| block.call(req) }
+    end
+
+    # Registers an after-response interceptor for the remote.
+    def on_response(&block : ::HTTP::Client::Response -> ::HTTP::Client::Response)
+      @remote.on_response { |resp| block.call(resp) }
+    end
+
+    # Registers a conflict resolver for `put`, wherever it writes to.
+    def on_conflict(&block : Document, Document -> Document?)
+      @put_conflict_resolver = block
+      @remote.on_conflict { |existing, attempted| block.call(existing, attempted) }
+    end
+
+    # Registers a conflict resolver for `remove`, wherever it writes to.
+    def on_remove_conflict(&block : Document, String -> Bool?)
+      @remove_conflict_resolver = block
+      @remote.on_remove_conflict { |existing, rev| block.call(existing, rev) }
     end
 
     # -------------------------------------------------------------------------
@@ -74,21 +113,48 @@ module CouchDB
     # replicated to local. In local mode: delegates to `super` (local SQLite).
     def put(doc : Document) : NamedTuple(ok: Bool, id: String, rev: String)
       return super unless @write_upstream
-      # Capture local seq BEFORE the remote write so we don't miss the
-      # replicated change if the pull fiber delivers it quickly.
-      since = @adapter.info[:update_seq].to_s
       result = @remote.put(doc)
-      wait_for_local(result[:id], result[:rev], since: since)
+      wait_for_local({result[:id] => [result[:rev]]})
       result
     end
 
-    # In upstream mode: removes on the remote and blocks until the tombstone
-    # has replicated to local. In local mode: delegates to `super`.
+    # In upstream mode: removes on the remote and blocks until the result has
+    # replicated to local. In local mode: delegates to `super`.
     def remove(id : String, rev : String) : NamedTuple(ok: Bool)
       return super unless @write_upstream
-      since = @adapter.info[:update_seq].to_s
       result = @remote.remove(id, rev)
-      wait_for_local_deletion(id, since: since)
+      # The remote may still have a live conflicting revision, which then wins.
+      expected = current_rev(@remote, id)
+      wait_until("removal of #{id}") { current_rev(@adapter, id) == expected }
+      result
+    end
+
+    # In upstream mode: writes to the remote and blocks until all accepted documents
+    # have replicated to local. In local mode: delegates to `super`.
+    def bulk_docs(docs : Array(Document), new_edits : Bool = true) : Array(NamedTuple(id: String, rev: String, ok: Bool))
+      return super unless @write_upstream
+      results = @remote.bulk_docs(docs, new_edits)
+      written = results.select(&.[:ok]).group_by(&.[:id]).transform_values(&.map(&.[:rev]))
+      wait_for_local(written)
+      results
+    end
+
+    # In upstream mode: stores the attachment on the remote and blocks until it has
+    # replicated to local. In local mode: delegates to `super`.
+    def put_attachment(id : String, attname : String, rev : String,
+                       data : Bytes, content_type : String) : NamedTuple(ok: Bool, id: String, rev: String)
+      return super unless @write_upstream
+      result = @remote.put_attachment(id, attname, rev, data, content_type)
+      wait_for_local({result[:id] => [result[:rev]]})
+      result
+    end
+
+    # In upstream mode: deletes the attachment on the remote and blocks until that has
+    # replicated to local. In local mode: delegates to `super`.
+    def delete_attachment(id : String, attname : String, rev : String) : NamedTuple(ok: Bool, id: String, rev: String)
+      return super unless @write_upstream
+      result = @remote.delete_attachment(id, attname, rev)
+      wait_for_local({result[:id] => [result[:rev]]})
       result
     end
 
@@ -96,12 +162,26 @@ module CouchDB
     # Lifecycle
     # -------------------------------------------------------------------------
 
-    # Stops background sync fibers and closes both the local and remote adapters.
-    # Fibers complete their current in-progress `replicate` call before stopping.
+    # Stops the background sync fibers and closes both the local and remote adapters.
+    # Waits up to `CLOSE_TIMEOUT` for a replication run in progress to finish.
     def close
-      @running = false
+      unless @stop.closed?
+        @stop.close
+        wait_for_fibers unless @sync_fibers.includes?(Fiber.current)
+      end
       super # closes local SQLite
       @remote.close
+    end
+
+    private def wait_for_fibers
+      deadline = Time.instant + CLOSE_TIMEOUT
+      @sync_fibers.size.times do
+        select
+        when @done.receive
+        when timeout({deadline - Time.instant, Time::Span.zero}.max)
+          return
+        end
+      end
     end
 
     # -------------------------------------------------------------------------
@@ -109,51 +189,46 @@ module CouchDB
     # -------------------------------------------------------------------------
 
     private def start_sync(heartbeat : Int32)
-      spawn_sync_fiber("push", @adapter, @remote.adapter, heartbeat)
-      spawn_sync_fiber("pull", @remote.adapter, @adapter, heartbeat)
+      @sync_fibers << spawn_sync_fiber("push", @adapter, @remote.adapter, heartbeat.milliseconds)
+      @sync_fibers << spawn_sync_fiber("pull", @remote.adapter, @adapter, heartbeat.milliseconds)
     end
 
-    private def spawn_sync_fiber(direction : String, source : Adapter, target : Adapter, heartbeat : Int32)
-      remote_adapter = @remote.adapter
-      initial_backoff = @sync_initial_backoff
-      max_backoff = @sync_max_backoff
+    private def spawn_sync_fiber(direction : String, source : Adapter, target : Adapter, heartbeat : Time::Span) : Fiber
       spawn do
-        current_seq = "0"
-        backoff = initial_backoff
-        while @running
+        backoff = @sync_initial_backoff
+        until @stop.closed?
           begin
-            source.changes_feed(since: current_seq, heartbeat: heartbeat) do |change|
-              current_seq = change["seq"]?.try(&.as_s?) || current_seq
-              break # one change is enough to trigger a replication run
+            session = Replication::Replicator.new(source, target).replicate
+            unless session.ok?
+              raise(session.exception || ReplicationError.new(session.error || "replication failed"))
             end
+            backoff = @sync_initial_backoff
+            wait_for_change(source, session.last_seq, heartbeat)
           rescue ex : Exception
+            break if @stop.closed?
             notify_error(direction, ex)
-            sleep backoff
-            backoff = {backoff * 2, max_backoff}.min
-            next
-          end
-          next unless @running
-          begin
-            session = Replication::Replicator.new(source, target,
-              checkpoint_store: remote_adapter).replicate
-            if session.ok?
-              # Guard: don't regress to "0" on a no-op run. Session#last_seq
-              # stays at "0" when the changes batch was empty and record_batch
-              # was never called; current_seq already holds the triggering seq.
-              seq = session.last_seq
-              current_seq = seq unless seq == "0" && current_seq != "0"
-              backoff = initial_backoff
-            else
-              notify_error(direction, Exception.new(session.error || "replication failed"))
-              sleep backoff
-              backoff = {backoff * 2, max_backoff}.min
-            end
-          rescue ex : Exception
-            notify_error(direction, ex)
-            sleep backoff
-            backoff = {backoff * 2, max_backoff}.min
+            pause(backoff)
+            backoff = {backoff * 2, @sync_max_backoff}.min
           end
         end
+      ensure
+        @done.send(nil)
+      end
+    end
+
+    # Polls *source* until it has a change after *since* or the replica is closed.
+    private def wait_for_change(source : Adapter, since : String, heartbeat : Time::Span)
+      until @stop.closed?
+        return unless source.changes(since, 1, false)[:results].empty?
+        pause(heartbeat)
+      end
+    end
+
+    # Sleeps for *span*, returning early when the replica is closed.
+    private def pause(span : Time::Span)
+      select
+      when @stop.receive?
+      when timeout(span)
       end
     end
 
@@ -166,45 +241,24 @@ module CouchDB
     # Upstream-write helpers
     # -------------------------------------------------------------------------
 
-    # Polls the local Changes API (starting from *since*) until *id* appears
-    # at exactly *rev*, or until the timeout elapses.
-    # Using `changes` tracks sequence progress so we don't re-scan seen entries.
-    # Calls via `self` (inherited from `Database`) to pick up the `limit: nil` default.
-    private def wait_for_local(id : String, rev : String, since : String)
-      deadline = Time.instant + UPSTREAM_WAIT_TIMEOUT
-      current = since
-      while Time.instant < deadline
-        result = changes(since: current, include_docs: false)
-        result[:results].each do |change|
-          if change["id"]?.try(&.as_s?) == id
-            begin
-              return if get(id).rev == rev
-            rescue NotFound
-            end
-          end
-        end
-        current = result[:last_seq]
-        sleep UPSTREAM_WAIT_INTERVAL
-      end
-      raise Error.new("Timeout waiting for #{id}@#{rev} to replicate locally")
+    # Blocks until the local database knows all of *id_revs*.
+    private def wait_for_local(id_revs : Hash(String, Array(String)))
+      wait_until("replication of #{id_revs.keys.join(", ")}") { @adapter.revs_diff(id_revs).empty? }
     end
 
-    # Polls the local Changes API until the deletion tombstone for *id* appears
-    # (`_deleted: true` in a change entry), or until the timeout elapses.
-    private def wait_for_local_deletion(id : String, since : String)
+    private def wait_until(what : String, &)
       deadline = Time.instant + UPSTREAM_WAIT_TIMEOUT
-      current = since
-      while Time.instant < deadline
-        result = changes(since: current, include_docs: false)
-        result[:results].each do |change|
-          if change["id"]?.try(&.as_s?) == id
-            return if change["deleted"]?.try(&.as_bool?) == true
-          end
-        end
-        current = result[:last_seq]
+      until yield
+        raise Error.new("Timeout waiting for local #{what}") if Time.instant >= deadline
         sleep UPSTREAM_WAIT_INTERVAL
       end
-      raise Error.new("Timeout waiting for deletion of #{id} to replicate locally")
+    end
+
+    # Winning revision of *id*, or `nil` when it is missing or deleted.
+    private def current_rev(db : Adapter, id : String) : String?
+      db.get(id).rev
+    rescue NotFound
+      nil
     end
   end
 end

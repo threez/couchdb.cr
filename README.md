@@ -392,11 +392,33 @@ puts session.last_seq        # last sequence number processed
 puts session.error           # error message if ok == false
 ```
 
-Replication is **resumable** — a checkpoint is written to both source and target after every batch of 100 documents, so interrupted replications restart from where they left off.
+Replication is **resumable** — a checkpoint is written to both source and target after every batch of 100 documents, so interrupted replications restart from where they left off. A checkpoint is only used when both sides agree on it; if either database was recreated or restored from a backup, all changes are scanned again (documents that are already present are not re-sent).
+
+If a document cannot be transferred, for example because a validation function rejects it, the other documents are still replicated. The session then has `ok? == false` and a non-zero `doc_write_failures`, and the next run tries that document again.
+
+Filtered runs keep their own checkpoints, separate from full runs. `doc_ids` and `selector` are identified automatically. A `filter` proc cannot be, so it scans all changes on every run unless you name it:
+
+```crystal
+local.replicate_to(remote, filter: only_notes, filter_id: "only-notes-v1")
+```
+
+#### Conflicts
+
+When both sides edit the same document, both revisions are kept. The winner is chosen the way CouchDB does it (live before deleted, then highest generation, then highest hash), so all replicas show the same version. The other leaf revisions are listed after the winner in `changes`. Removing one resolves the conflict; it then stays listed as a deleted leaf:
+
+```crystal
+local.changes[:results].each do |change|
+  _winner, *losers = change["changes"].as_a.map(&.["rev"].as_s)
+  losers.each do |rev|
+    doc = local.bulk_get([{id: change["id"].as_s, rev: rev}]).first # inspect or merge it
+    local.remove(doc.id, rev) unless doc.deleted?                   # resolve the conflict
+  end
+end
+```
 
 ### Continuous Sync
 
-`Database.local_replica` creates a local SQLite database that continuously syncs bidirectionally with a remote CouchDB. Two background fibers (push and pull) run for the lifetime of the object. Checkpoints are stored on the remote only, so deleting and recreating the local file resumes from where replication left off.
+`Database.local_replica` creates a local SQLite database that continuously syncs bidirectionally with a remote CouchDB. Two background fibers (push and pull) run for the lifetime of the object. The local file can be deleted at any time: the next start pulls everything again (local changes that were not pushed yet are lost with it).
 
 ```crystal
 db = CouchDB::Database.local_replica("notes.db",
@@ -406,7 +428,7 @@ db = CouchDB::Database.local_replica("notes.db",
 db.put(note)
 db.get("note-1")
 
-db.close   # stops sync fibers and closes both adapters
+db.close   # stops sync fibers (waits up to 5 s for a run in progress), closes both adapters
 ```
 
 #### Write modes
@@ -421,7 +443,7 @@ db.get(result[:id])     # available locally right away
 # … push fiber syncs to remote in the background
 ```
 
-**Upstream writes** (`write_upstream: true`) — `put`/`remove` write to the remote first, then block until the change has been replicated locally. Reads always come from local.
+**Upstream writes** (`write_upstream: true`) — `put`, `remove`, `bulk_docs` and the attachment methods write to the remote first, then block until the change has been replicated locally. Reads always come from local.
 
 ```crystal
 db = CouchDB::Database.local_replica("notes.db", remote_url,
@@ -433,7 +455,7 @@ db.get(result[:id])     # guaranteed to be present immediately
 
 Use upstream mode when you need read-your-own-writes consistency across devices, or when the local store is treated as a cache rather than the source of truth.
 
-> **Timeout**: upstream `put`/`remove` raise `CouchDB::Error` if the change does not replicate locally within 5 seconds.
+> **Timeout**: upstream writes raise `CouchDB::Error` if the change does not replicate locally within 5 seconds.
 
 #### Heartbeat
 
@@ -485,7 +507,7 @@ This logs the same errors that `on_sync_error` receives. Both mechanisms can be 
 
 #### Conflict resolution
 
-Concurrent edits on both sides can produce `Conflict` errors during the push sync. Register `on_conflict` on the replica to resolve them automatically:
+Edits made on both sides between two sync runs are kept as conflicting revisions; see [Conflicts](#conflicts). They do not call `on_conflict`. That hook handles a `put` whose `rev` is out of date, for example because the pull fiber updated the document after you read it:
 
 ```crystal
 db = CouchDB::Database.local_replica("notes.db", remote_url)
@@ -549,21 +571,24 @@ CouchDB::Adapter            abstract interface
   └── Adapter::HTTP          remote CouchDB via HTTP::Client
         |
 CouchDB::Replication::Replicator   7-step CouchDB protocol
-  ├── Replication::Checkpoint       _local/ checkpoint read/write (remote only for LocalReplica)
+  ├── Replication::Checkpoint       _local/ checkpoint read/write
   └── Replication::Session          result object for one replication run
 ```
 
 ### SQLite schema
 
-Four tables underpin the local adapter:
+These tables underpin the local adapter:
 
-- `docs` — every revision of every document (enables `revs_diff`)
-- `revs` — parent-revision linkage tree
+- `docs` — every stored revision of every document; `leaf` marks revisions without a successor, `winner` the one `get` returns
+- `revs` — parent-revision linkage, including ancestors whose body is unknown
 - `local_docs` — `_local/` documents; checkpoints, never replicated
 - `update_seq` — append-only sequence log; ROWID is the `update_seq`
-- `attachments` — current binary attachment data keyed by `(doc_id, name)`
+- `attachments` — attachment data of all leaf revisions, keyed by `(doc_id, name, digest)`
+- `meta` — database UUID, part of the replication checkpoint ID
 
-The "winning" revision is the one with the highest `seq` for a given `id`. Deleted documents are soft-deleted (a `deleted=1` row is stored) so their revisions remain queryable for replication.
+Deleted documents are soft-deleted (a `deleted=1` row is stored) so the deletion can be replicated. A deleted document can be recreated by a `put` without a `rev`.
+
+The schema version is kept in `PRAGMA user_version`. Files written by v0.3 are upgraded when opened; v0.3 must not write to them afterwards.
 
 ## Development
 

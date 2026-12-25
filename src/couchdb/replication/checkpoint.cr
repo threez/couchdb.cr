@@ -9,42 +9,38 @@ module CouchDB
     # from where the previous run left off rather than reprocessing the entire
     # changes feed.
     #
-    # By default checkpoints are stored on both the source and the target adapter.
-    # The starting sequence is the minimum of the two checkpoints so that neither
-    # side can get ahead of the other.
+    # By default checkpoints are stored on both the source and the target adapter, and
+    # are only trusted when both sides hold the same one. If either database was
+    # recreated or restored from a backup, replication starts over; `revs_diff` keeps
+    # that cheap. Sequences are opaque strings and are never compared by value.
     #
     # When a *store* adapter is provided, checkpoints are read from and written to
-    # that single adapter only (typically the remote). This is the PouchDB pattern:
-    # the remote retains the checkpoint, so a deleted/recreated local store resumes
-    # replication without a full resync.
+    # that single adapter only.
     class Checkpoint
       CHECKPOINT_PREFIX = "_local/"
 
       @checkpoint_id : String
 
       # Creates a checkpoint manager for the given *source* and *target* adapters.
-      # The checkpoint document ID is derived from the MD5 of both database names,
-      # giving a stable, collision-resistant identifier for this replication pair.
+      # The checkpoint document ID is derived from the `Adapter#replication_id` of both
+      # sides and from *scope*, which must describe any filtering: runs that see
+      # different documents must not share a checkpoint.
       #
       # Pass *store* to pin checkpoint reads and writes to a single adapter.
-      def initialize(@source : Adapter, @target : Adapter, @store : Adapter? = nil)
+      def initialize(@source : Adapter, @target : Adapter, @store : Adapter? = nil, @scope : String = "")
         @checkpoint_id = compute_id
       end
 
       # Returns the sequence number to start from for this replication.
       #
-      # When a *store* adapter was given, reads only from that adapter.
-      # Otherwise reads from both source and target and returns the minimum,
-      # ensuring that neither side can skip changes the other has not yet seen.
-      # Returns `"0"` when no checkpoint exists.
+      # Returns `"0"` when no checkpoint exists or the two sides disagree.
       def read : String
         if s = @store
-          read_from(s)
-        else
-          source_n = read_from(@source).to_i64? || 0_i64
-          target_n = read_from(@target).to_i64? || 0_i64
-          {source_n, target_n}.min.to_s
+          return read_from(s).try(&.first) || "0"
         end
+        source = read_from(@source)
+        return "0" unless source && source == read_from(@target)
+        source.first
       end
 
       # Writes *seq* as the new checkpoint.
@@ -65,11 +61,13 @@ module CouchDB
         end
       end
 
-      private def read_from(adapter : Adapter) : String
+      # Returns the stored `{last_seq, session_id}`, or `nil` when there is none.
+      private def read_from(adapter : Adapter) : {String, String}?
         doc = adapter.get_local(checkpoint_doc_id)
-        doc["last_seq"]?.try(&.as_s?) || "0"
+        last_seq = doc["last_seq"]?.try(&.as_s?) || return
+        {last_seq, doc["session_id"]?.try(&.as_s?) || ""}
       rescue NotFound
-        "0"
+        nil
       end
 
       private def write_to(adapter : Adapter, doc : Document)
@@ -87,9 +85,7 @@ module CouchDB
       end
 
       private def compute_id : String
-        source_info = @source.info
-        target_info = @target.info
-        Digest::MD5.hexdigest("#{source_info[:db_name]}:#{target_info[:db_name]}")
+        Digest::MD5.hexdigest([@source.replication_id, @target.replication_id, @scope].to_json)
       end
     end
   end

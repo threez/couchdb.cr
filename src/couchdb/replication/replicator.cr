@@ -11,6 +11,10 @@ module CouchDB
     # and target after every batch of `BATCH_SIZE` (100) documents so that an
     # interrupted run can continue from where it left off.
     #
+    # When a document cannot be transferred, the remaining documents still are, but the
+    # checkpoint stays before the failed batch and the session ends as failed. The next
+    # run therefore retries that document.
+    #
     # Steps per batch:
     # 1. Verify peers (fetch `info` from source and target)
     # 2. Read checkpoint (determine `since` sequence)
@@ -28,6 +32,9 @@ module CouchDB
       # *filter* is an arbitrary predicate applied after `bulk_get`; only documents
       # for which it returns `true` are written to the target.
       #
+      # Runs with a *filter* are only checkpointed when *filter_id* identifies the
+      # filter; otherwise every run scans all changes.
+      #
       # Both options are composable: set both to filter by ID *and* by content.
       def initialize(
         @source : Adapter,
@@ -35,6 +42,7 @@ module CouchDB
         @doc_ids : Array(String)? = nil,
         @filter : Proc(Document, Bool)? = nil,
         @checkpoint_store : Adapter? = nil,
+        @filter_id : String? = nil,
       )
       end
 
@@ -51,8 +59,9 @@ module CouchDB
         # Step 1 & 2: Verify peers (info already fetched above — raises on failure)
 
         # Step 3: Read checkpoint
-        checkpoint = Checkpoint.new(@source, @target, @checkpoint_store)
-        since = checkpoint.read
+        checkpoint = build_checkpoint
+        since = checkpoint.try(&.read) || "0"
+        session.start_at(since)
 
         loop do
           # Step 4: Get changes feed
@@ -74,17 +83,19 @@ module CouchDB
           unless missing.empty?
             pairs = missing.flat_map { |id, info| info[:missing].map { |rev| {id: id, rev: rev} } }
             fetched = @source.bulk_get(pairs)
+            unavailable = {pairs.size - fetched.size, 0}.max
             if proc = @filter
               fetched = fetched.select { |doc| proc.call(doc) }
             end
             docs_read = fetched.size
             docs_written, failures = write_docs(fetched) unless fetched.empty?
+            failures += unavailable
           end
 
           session.record_batch(docs_read, docs_written, failures, last_seq)
 
-          # Step 7: Write checkpoint after each batch
-          checkpoint.write(last_seq)
+          # Step 7: Write checkpoint after each batch, but never past a failure
+          checkpoint.try(&.write(last_seq)) if session.doc_write_failures == 0
 
           since = last_seq
 
@@ -92,12 +103,23 @@ module CouchDB
           break if results.size < BATCH_SIZE
         end
 
-        session.finish!
+        if session.doc_write_failures > 0
+          session.fail!("#{session.doc_write_failures} document(s) could not be replicated")
+        else
+          session.finish!
+        end
         session
       rescue ex : Exception
         session = Session.new(@source.info[:db_name], @target.info[:db_name]) rescue Session.new("source", "target")
-        session.fail!(ex.message || "unknown error")
+        session.fail!(ex.message || "unknown error", ex)
         session
+      end
+
+      private def build_checkpoint : Checkpoint?
+        return if @filter && @filter_id.nil?
+        doc_ids = @doc_ids.try(&.uniq.sort!)
+        scope = doc_ids || @filter_id ? {doc_ids, @filter_id}.to_json : ""
+        Checkpoint.new(@source, @target, @checkpoint_store, scope)
       end
 
       private def build_id_revs(results : Array(JSON::Any)) : Hash(String, Array(String))
