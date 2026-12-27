@@ -14,6 +14,6 @@ require "./couchdb/database"
 require "./couchdb/local_replica"
 
 module CouchDB
-  VERSION = "0.4.0"
+  VERSION = "0.4.1"
   Log     = ::Log.for("couchdb")
 end

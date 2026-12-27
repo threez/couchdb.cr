@@ -7,6 +7,8 @@ tagged via `make tag`).
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-27
+
 ### Fixed
 
 - `sync` returned `ok? == true` when the pull failed but the push succeeded. It
