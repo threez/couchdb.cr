@@ -154,7 +154,11 @@ module CouchDB
       resolver = @put_conflict_resolver
       raise ex unless resolver
 
-      existing = @adapter.get(doc.id)
+      existing = begin
+        @adapter.get(doc.id)
+      rescue NotFound
+        raise ex # deleted in the meantime
+      end
       resolved = resolver.call(existing, doc)
       raise ex unless resolved
 

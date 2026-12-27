@@ -43,6 +43,16 @@ describe CouchDB::Database do
       expect_raises(CouchDB::Conflict) { db.put(stale) }
     end
 
+    it "re-raises Conflict when the document has been deleted" do
+      db = mem_db
+      rev = db.put(make_doc("gone", v: "1"))[:rev]
+      db.remove("gone", rev)
+      db.on_conflict { |_existing, attempted| attempted }
+      stale = make_doc("gone", v: "2")
+      stale.rev = rev
+      expect_raises(CouchDB::Conflict) { db.put(stale) }
+    end
+
     it "retries with the resolved doc and writes successfully" do
       db = mem_db
       db.put(make_doc("merge-me", v: "original"))
