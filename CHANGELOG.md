@@ -7,6 +7,8 @@ tagged via `make tag`).
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-27
+
 ### Fixed
 
 - SQLite: a path containing `#`, `?`, `+` or `%` opened another file: `c#1.db` and
