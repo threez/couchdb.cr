@@ -328,5 +328,20 @@ describe CouchDB::Database do
         db.find(sel(%({"type": {"$unknown": "note"}})))
       end
     end
+
+    it "tells large integers apart" do
+      db = mem_db
+      seed(db, "doc-1", n: 9007199254740992_i64)
+      seed(db, "doc-2", n: 9007199254740993_i64)
+      db.find(sel(%({"n": 9007199254740993})))[:docs].map(&.["_id"]).should eq(["doc-2"])
+    end
+
+    it "$mod does not match fractions, and accepts any number" do
+      db = mem_db
+      seed(db, "doc-1", n: 2.5)
+      seed(db, "doc-2", n: 1e300)
+      seed(db, "doc-3", n: 4_i64)
+      db.find(sel(%({"n": {"$mod": [2, 0]}})))[:docs].map(&.["_id"]).should eq(["doc-2", "doc-3"])
+    end
   end
 end

@@ -174,6 +174,23 @@ describe CouchDB::Database do
   end
 end
 
+describe CouchDB::Database do
+  it "reports a failed pull of sync, even if the push succeeds" do
+    FakeCouchDB.run do |fake|
+      fake.store.put(sdoc("remote"))
+      local = mem_database
+      local.put(sdoc("local"))
+      remote = CouchDB::Database.new(fake.url)
+      remote.on_request { |req| raise IO::Error.new("connection lost") if req.path.ends_with?("/_bulk_get") }
+
+      session = local.sync(remote)
+      session.ok?.should be_false
+      session.error.should eq("connection lost")
+      fake.store.get("local").id.should eq("local")
+    end
+  end
+end
+
 describe CouchDB::LocalReplica do
   it "stops polling and reports nothing after close" do
     FakeCouchDB.run do |fake|
