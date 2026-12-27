@@ -120,14 +120,52 @@ module CouchDB
       # connection pool is limited to a single connection (`max_pool_size=1`) to
       # keep `:memory:` databases on one connection and avoid SQLite write-lock
       # contention on file databases.
+      #
+      # Raises `Error` if *path* does not exist but an older version stored this
+      # database under another name (see `.legacy_path`).
       def initialize(path : String)
+        refuse_legacy_file(path)
         # max_pool_size=1 ensures :memory: databases stay on a single connection
         # and also avoids SQLite write-lock contention
-        @db = DB.open("sqlite3:#{path}?max_pool_size=1")
+        @db = DB.open(SQLite.uri(path))
         # Use path as db_name for stable checkpoint IDs; random suffix for :memory:
         @db_name = path == ":memory:" ? "sqlite_#{Random::Secure.hex(8)}" : path
         migrate!
         @replication_id = "sqlite:#{@db.scalar("SELECT value FROM meta WHERE key = 'uuid'").as(String)}"
+      end
+
+      # The connection URI of the file *path*. The driver decodes the path, so
+      # `#`, `?`, `+` and `%` must be encoded.
+      protected def self.uri(path : String) : String
+        "sqlite3:#{URI.encode_www_form(path)}?max_pool_size=1"
+      end
+
+      # The file that versions up to 0.4.1 opened for *path*: they did not encode it,
+      # so `c#1.db` became `c` and `a+b.db` became `a b.db`. Nil if it is the same.
+      protected def self.legacy_path(path : String) : String?
+        legacy = SQLite3::Connection.filename(URI.parse("sqlite3:#{path}?max_pool_size=1"))
+        legacy unless legacy == path || legacy.empty?
+      rescue URI::Error
+        nil
+      end
+
+      # Starting with an empty database would look like a loss of data. Moving the
+      # old file is left to the user: it may belong to several paths, or be a
+      # database of its own.
+      private def refuse_legacy_file(path : String) : Nil
+        return if path == ":memory:" || File.exists?(path)
+        legacy = SQLite.legacy_path(path)
+        return unless legacy && File.file?(legacy) && couchdb_file?(legacy)
+        raise Error.new("#{path} does not exist, but couchdb.cr up to 0.4.1 stored this database in #{legacy}. " \
+                        "Rename that file to #{path} to keep its data (copy it if other databases were stored in it too), or create an empty file #{path} to start a new database.")
+      end
+
+      private def couchdb_file?(path : String) : Bool
+        DB.open(SQLite.uri(path)) do |db|
+          db.scalar("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('docs', 'revs', 'update_seq')") == 3
+        end
+      rescue SQLite3::Exception | DB::Error
+        false
       end
 
       # Closes the underlying database connection pool.
