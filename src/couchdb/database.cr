@@ -458,11 +458,15 @@ module CouchDB
       remote : Database,
       doc_ids : Array(String)? = nil,
       selector : JSON::Any? = nil,
+    #
+    # Returns the `Replication::Session` of the push, or that of the pull if only the
+    # pull failed.
       filter : Proc(Document, Bool)? = nil,
       filter_id : String? = nil,
     )
-      replicate_from(remote, doc_ids: doc_ids, selector: selector, filter: filter, filter_id: filter_id)
-      replicate_to(remote, doc_ids: doc_ids, selector: selector, filter: filter, filter_id: filter_id)
+      pull = replicate_from(remote, doc_ids: doc_ids, selector: selector, filter: filter, filter_id: filter_id)
+      push = replicate_to(remote, doc_ids: doc_ids, selector: selector, filter: filter, filter_id: filter_id)
+      push.ok? && !pull.ok? ? pull : push
     end
 
     # Creates a `LocalReplica`: a local SQLite database that continuously syncs
