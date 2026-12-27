@@ -7,6 +7,17 @@ tagged via `make tag`).
 
 ## [Unreleased]
 
+### Fixed
+
+- SQLite: a path containing `#`, `?`, `+` or `%` opened another file: `c#1.db` and
+  `c#2.db` both opened `c` and shared their documents, `a+b.db` opened `a b.db`.
+  The file now has exactly the given name.
+
+  **If you use such a path**, opening it raises an error that names the old file,
+  as long as only that one exists. Nothing is moved or deleted. Rename the old file
+  while no program uses it. If several paths shared it, copy it for each of them;
+  every copy then holds the documents of all.
+
 ## [0.4.1] - 2026-12-27
 
 ### Fixed
