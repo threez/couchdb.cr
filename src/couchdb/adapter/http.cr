@@ -277,7 +277,7 @@ module CouchDB
       # HTTP implementation of `Adapter#get_local`. See `Adapter#get_local` for the contract.
       def get_local(id : String) : Document
         full_id = local_id(id)
-        resp = get_request("#{@db_path}/#{full_id}")
+        resp = get_request("#{@db_path}/#{encode_doc_id(full_id)}")
         raise NotFound.new(full_id) if resp.status_code == 404
         check_response!(resp)
         Document.from_json(resp.body)
@@ -288,7 +288,7 @@ module CouchDB
         raw_id = doc.id
         raise BadRequest.new("Missing _id") if raw_id.empty?
         full_id = local_id(raw_id)
-        resp = put_request("#{@db_path}/#{full_id}", doc.to_json)
+        resp = put_request("#{@db_path}/#{encode_doc_id(full_id)}", doc.to_json)
         raise Conflict.new(full_id, doc.rev || "") if resp.status_code == 409
         check_response!(resp)
         data = JSON.parse(resp.body)
@@ -301,7 +301,7 @@ module CouchDB
       end
 
       private def fetch_attachment(id : String, attname : String, rev : String? = nil) : NamedTuple(data: Bytes, content_type: String)
-        path = "#{@db_path}/#{encode_doc_id(id)}/#{encode_doc_id(attname)}"
+        path = "#{@db_path}/#{encode_doc_id(id)}/#{encode_segment(attname)}"
         path += "?rev=#{URI.encode_www_form(rev)}" if rev
         resp = get_request(path)
         raise NotFound.new("#{id}/#{attname}") if resp.status_code == 404
@@ -313,7 +313,7 @@ module CouchDB
       # HTTP implementation of `Adapter#put_attachment`. See `Adapter#put_attachment` for the contract.
       def put_attachment(id : String, attname : String, rev : String,
                          data : Bytes, content_type : String) : NamedTuple(ok: Bool, id: String, rev: String)
-        path = "#{@db_path}/#{encode_doc_id(id)}/#{encode_doc_id(attname)}?rev=#{URI.encode_www_form(rev)}"
+        path = "#{@db_path}/#{encode_doc_id(id)}/#{encode_segment(attname)}?rev=#{URI.encode_www_form(rev)}"
         resp = put_raw_request(path, data, content_type)
         raise Conflict.new(id, rev) if resp.status_code == 409
         check_response!(resp)
@@ -323,7 +323,7 @@ module CouchDB
 
       # HTTP implementation of `Adapter#delete_attachment`. See `Adapter#delete_attachment` for the contract.
       def delete_attachment(id : String, attname : String, rev : String) : NamedTuple(ok: Bool, id: String, rev: String)
-        path = "#{@db_path}/#{encode_doc_id(id)}/#{encode_doc_id(attname)}?rev=#{URI.encode_www_form(rev)}"
+        path = "#{@db_path}/#{encode_doc_id(id)}/#{encode_segment(attname)}?rev=#{URI.encode_www_form(rev)}"
         resp = delete_request(path)
         raise NotFound.new("#{id}/#{attname}") if resp.status_code == 404
         raise Conflict.new(id, rev) if resp.status_code == 409
@@ -361,11 +361,21 @@ module CouchDB
         @request_interceptor.try(&.call(request))
         http = client
         resp = begin
-          http.exec(request)
+          http.exec(request) { |streamed| read_response(streamed) }
         ensure
           http.close
         end
         @response_interceptor.try(&.call(resp)) || resp
+      end
+
+      # Reads the body as raw bytes. `HTTP::Client` would convert it to UTF-8 if the
+      # Content-Type names another charset, which changes attachments.
+      private def read_response(resp : ::HTTP::Client::Response) : ::HTTP::Client::Response
+        body = resp.body_io?.try do |io|
+          io.set_encoding("UTF-8")
+          io.gets_to_end
+        end
+        ::HTTP::Client::Response.new(resp.status, body, resp.headers, resp.status_message, resp.version)
       end
 
       private def get_request(path : String) : ::HTTP::Client::Response
@@ -432,8 +442,15 @@ module CouchDB
       end
 
       private def encode_doc_id(id : String) : String
+        {"_design/", "_local/"}.each do |prefix|
+          return prefix + encode_segment(id.lchop(prefix)) if id.starts_with?(prefix)
+        end
+        encode_segment(id)
+      end
+
+      private def encode_segment(segment : String) : String
         String.build do |io|
-          id.each_byte do |byte|
+          segment.each_byte do |byte|
             char = byte.unsafe_chr
             if char.ascii_alphanumeric? || char.in?('-', '.', '_', '~',  # unreserved
                  ':', '@',                                               # pchar extras
