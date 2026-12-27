@@ -7,6 +7,21 @@ tagged via `make tag`).
 
 ## [Unreleased]
 
+### Fixed
+
+- `sync` returned `ok? == true` when the pull failed but the push succeeded. It
+  now returns the failed session.
+- `get_attachment` over HTTP returned altered bytes if the content type named a
+  charset other than UTF-8.
+- Design documents could not be read over HTTP, as CouchDB answers the encoded
+  slash in `_design%2Fname` with a redirect.
+- `get_local` and `put_local` over HTTP did not encode the document ID.
+- `find` and `query` treated different integers above 2^53 as equal.
+- `$mod` matched fractions, and it and `_sum` raised `OverflowError` for large
+  numbers.
+- `put` with an `on_conflict` hook raised `NotFound` instead of `Conflict` if the
+  document had been deleted.
+
 ## [0.4.0] - 2026-12-25
 
 SQLite files written by v0.3 are upgraded when opened. This is one-way: v0.3

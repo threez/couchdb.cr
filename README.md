@@ -21,7 +21,7 @@ Add to your `shard.yml`:
 dependencies:
   couchdb:
     github: threez/couchdb.cr
-    version: ~> 0.2
+    version: ~> 0.4
 ```
 
 Then run:
@@ -52,10 +52,10 @@ puts fetched.rev               # => "1-5d41402abc4b2a76b9719d911017c592"
 # Update — provide the current rev
 fetched["message"] = JSON::Any.new("updated")
 fetched.rev = result[:rev]
-db.put(fetched)
+result = db.put(fetched)
 
-# Delete
-db.remove("hello", fetched.rev!)
+# Delete — also needs the current rev
+db.remove("hello", result[:rev])
 ```
 
 ## Typed Documents
@@ -141,7 +141,7 @@ db.info                                                # => {db_name:, doc_count
 
 ### Changes Feed
 
-`changes_feed` opens a persistent streaming connection, yielding each change to a block. Call `break` to stop.
+`changes_feed` polls for changes, yielding each one to a block. Call `break` to stop.
 
 ```crystal
 # Stream all changes from the beginning
@@ -159,11 +159,11 @@ end
 ```
 
 - `since` (default `"0"`) — starting sequence (exclusive); `"0"` yields all changes
-- `heartbeat` (default `1000`) — polling interval in ms (SQLite) or CouchDB heartbeat in ms (HTTP)
+- `heartbeat` (default `1000`) — polling interval in ms
 - `include_docs` (default `false`) — embed full document bodies in each change entry
 
 **SQLite**: polls `update_seq` in a loop, sleeping `heartbeat` ms between polls.
-**HTTP**: opens a `feed=continuous` connection to CouchDB and reads the response body line by line.
+**HTTP**: polls `_changes` the same way, which also works behind proxies that do not support streaming.
 
 ### Query (map/reduce)
 
