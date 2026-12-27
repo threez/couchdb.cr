@@ -252,5 +252,12 @@ describe CouchDB::Database do
         end
       end
     end
+
+    it "_sum of large numbers does not overflow" do
+      db = mem_db
+      seed(db, "doc-1", n: 1e19)
+      result = db.query(reduce: "_sum") { |doc, emit| emit.call(nil, doc["n"]) }
+      result[:rows].first["value"].as_f.should eq(1e19)
+    end
   end
 end

@@ -458,13 +458,13 @@ module CouchDB
     # Bidirectional sync: pulls from *remote* then pushes to *remote*.
     # Equivalent to `replicate_from(remote)` followed by `replicate_to(remote)`.
     # Accepts the same *doc_ids*, *selector*, and *filter* options as `replicate_to`/`replicate_from`.
+    #
+    # Returns the `Replication::Session` of the push, or that of the pull if only the
+    # pull failed.
     def sync(
       remote : Database,
       doc_ids : Array(String)? = nil,
       selector : JSON::Any? = nil,
-    #
-    # Returns the `Replication::Session` of the push, or that of the pull if only the
-    # pull failed.
       filter : Proc(Document, Bool)? = nil,
       filter_id : String? = nil,
     )
@@ -529,7 +529,7 @@ module CouchDB
       when 0, 1, 2
         0 # null / false / true: same rank means value equality
       when 3
-        (a.as(JSON::Any).raw.as(Int64 | Float64).to_f64 <=> b.as(JSON::Any).raw.as(Int64 | Float64).to_f64) || 0
+        (a.as(JSON::Any).raw.as(Int64 | Float64) <=> b.as(JSON::Any).raw.as(Int64 | Float64)) || 0
       when 4
         (a.as(JSON::Any).as_s <=> b.as(JSON::Any).as_s) || 0
       when 5
@@ -575,8 +575,8 @@ module CouchDB
           raise ArgumentError.new("_sum requires numeric values, got: #{v.inspect}") unless v && (v.raw.is_a?(Int64) || v.raw.is_a?(Float64))
           v.raw.as(Int64 | Float64).to_f64
         end
-        t = total.to_i64
-        t.to_f64 == total ? JSON::Any.new(t) : JSON::Any.new(total)
+        integer = total == total.trunc && total.abs < Int64::MAX.to_f64
+        integer ? JSON::Any.new(total.to_i64) : JSON::Any.new(total)
       when "_stats"
         nums = values.map do |v|
           raise ArgumentError.new("_stats requires numeric values, got: #{v.inspect}") unless v && (v.raw.is_a?(Int64) || v.raw.is_a?(Float64))
@@ -744,7 +744,7 @@ module CouchDB
       return false unless num.is_a?(Int64) || num.is_a?(Float64)
       divisor = operand.as_a[0].raw.as(Int64 | Float64).to_i64
       remainder = operand.as_a[1].raw.as(Int64 | Float64).to_i64
-      num.as(Int64 | Float64).to_i64 % divisor == remainder
+      num % divisor == remainder
     end
 
     private def match_regex_op?(field_val : JSON::Any?, operand : JSON::Any) : Bool
